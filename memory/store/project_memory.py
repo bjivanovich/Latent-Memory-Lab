@@ -2,7 +2,8 @@
 Project-Level Neural Memory Cartridge & Manager.
 Manages isolated, selective, and pruneable neural memory per project.
 Ensures zero-token prompt injection and supports selective destruction,
-anti-bloat filtering, and cross-project fusion into UNME.
+anti-bloat filtering, lifecycle states (ACTIVE, ARCHIVED, SUSPENDED, DELETED),
+and crash-resilient atomic SSD persistence.
 """
 
 from typing import List, Dict, Any, Optional, Tuple
@@ -14,6 +15,13 @@ import torch
 import torch.nn.functional as F
 from pydantic import BaseModel, Field
 
+from memory.core.project_state import (
+    MemoryLifecycleState,
+    MemoryCategory,
+    ConsolidationAction,
+    MemoryRecordAttributes,
+)
+
 
 class ProjectMemoryRecord(BaseModel):
     """
@@ -23,9 +31,11 @@ class ProjectMemoryRecord(BaseModel):
     content: str
     embedding: List[float] = Field(description="768-dim canonical vector")
     tags: List[str] = Field(default_factory=list)
-    importance: float = Field(default=0.5, ge=0.0, le=1.0, description="Significance score to prevent noise accumulation")
+    category: MemoryCategory = Field(default=MemoryCategory.KNOWLEDGE)
+    importance: float = Field(default=0.5, ge=0.0, le=1.0)
     created_at: float = Field(default_factory=time.time)
     expires_at: Optional[float] = None
+    attributes: MemoryRecordAttributes = Field(default_factory=MemoryRecordAttributes)
     metadata: Dict[str, Any] = Field(default_factory=dict)
     is_tombstone: bool = False
 
@@ -33,7 +43,7 @@ class ProjectMemoryRecord(BaseModel):
 class ProjectMemoryCartridge:
     """
     Self-contained memory cartridge for a specific project.
-    Can be loaded, saved to SSD, pruned, destroyed, or merged into UNME.
+    Can be loaded, saved to SSD atomically, pruned, destroyed, or merged into UNME.
     """
 
     def __init__(
@@ -41,10 +51,12 @@ class ProjectMemoryCartridge:
         project_id: str,
         canonical_dim: int = 768,
         min_importance_threshold: float = 0.3,
+        lifecycle_state: MemoryLifecycleState = MemoryLifecycleState.ACTIVE,
     ) -> None:
         self.project_id = project_id
         self.canonical_dim = canonical_dim
         self.min_importance_threshold = min_importance_threshold
+        self.lifecycle_state = lifecycle_state
         self.records: Dict[str, ProjectMemoryRecord] = {}
         self.created_at: float = time.time()
         self.updated_at: float = time.time()
@@ -55,17 +67,19 @@ class ProjectMemoryCartridge:
         content: str,
         embedding: List[float],
         tags: Optional[List[str]] = None,
+        category: MemoryCategory = MemoryCategory.KNOWLEDGE,
         importance: float = 0.5,
         ttl_seconds: Optional[float] = None,
+        is_critical_protected: bool = False,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[ProjectMemoryRecord]:
         """
         Adds a memory record if it passes the anti-bloat importance filter.
-        Rejects filler/noise that would clutter memory.
+        Rejects filler/noise that would clutter memory (unless critical protected).
         """
-        if importance < self.min_importance_threshold:
-            # Filter out filler/noise to prevent memory bloating
-            return None
+        if not is_critical_protected and category != MemoryCategory.PROJECT_IDENTITY:
+            if importance < self.min_importance_threshold:
+                return None
 
         if len(embedding) != self.canonical_dim:
             raise ValueError(f"Expected embedding dimension {self.canonical_dim}, got {len(embedding)}")
@@ -74,13 +88,26 @@ class ProjectMemoryCartridge:
         record_id = f"{self.project_id}_{self._counter:06d}_{int(time.time() * 1000) % 100000}"
         expires_at = (time.time() + ttl_seconds) if ttl_seconds is not None else None
 
+        attrs = MemoryRecordAttributes(
+            importance=importance,
+            observed_utility=0.5,
+            access_frequency=0,
+            last_accessed_at=time.time(),
+            created_at=time.time(),
+            confidence=0.9,
+            redundancy_score=0.0,
+            is_critical_protected=is_critical_protected or (category == MemoryCategory.PROJECT_IDENTITY),
+        )
+
         rec = ProjectMemoryRecord(
             id=record_id,
             content=content,
             embedding=embedding,
             tags=tags or [],
+            category=category,
             importance=importance,
             expires_at=expires_at,
+            attributes=attrs,
             metadata=metadata or {},
         )
 
@@ -103,10 +130,17 @@ class ProjectMemoryCartridge:
         self.updated_at = time.time()
         return True
 
+    def set_lifecycle_state(self, state: MemoryLifecycleState) -> None:
+        """
+        Transitions the project memory state: ACTIVE, ARCHIVED, SUSPENDED, DELETED.
+        """
+        self.lifecycle_state = state
+        self.updated_at = time.time()
+
     def prune(self, min_importance: Optional[float] = None, remove_expired: bool = True) -> int:
         """
-        Garbage collector: sweeps away low-importance memories and expired temporary scratchpads.
-        Returns the number of pruned records.
+        Garbage collector: sweeps away low-importance memories, expired temporary scratchpads,
+        and tombstoned records.
         """
         now = time.time()
         threshold = min_importance if min_importance is not None else self.min_importance_threshold
@@ -115,6 +149,8 @@ class ProjectMemoryCartridge:
         for rec_id, rec in self.records.items():
             if rec.is_tombstone:
                 to_delete.append(rec_id)
+            elif rec.attributes.is_critical_protected or rec.category == MemoryCategory.PROJECT_IDENTITY:
+                continue
             elif remove_expired and rec.expires_at is not None and rec.expires_at <= now:
                 to_delete.append(rec_id)
             elif rec.importance < threshold:
@@ -137,23 +173,26 @@ class ProjectMemoryCartridge:
         """
         Searches active project memories using cosine similarity against the query.
         Returns a VRAM-ready tensor (K, canonical_dim) for zero-token latent injection.
+        Only queries active memories if the cartridge is in ACTIVE state.
         """
+        if self.lifecycle_state != MemoryLifecycleState.ACTIVE:
+            return torch.empty(0, self.canonical_dim), []
+
+        now = time.time()
         active_records = [
             r for r in self.records.values()
-            if not r.is_tombstone and (r.expires_at is None or r.expires_at > time.time())
+            if not r.is_tombstone and (r.expires_at is None or r.expires_at > now)
         ]
 
         if not active_records or query_vector is None:
             return torch.empty(0, self.canonical_dim), []
 
-        # Build tensor matrix on the fly
         mem_matrix = torch.tensor([r.embedding for r in active_records], dtype=torch.float32)
         mem_norms = F.normalize(mem_matrix, p=2, dim=-1)
 
         q = query_vector.view(1, -1)
         q_norm = F.normalize(q, p=2, dim=-1)
 
-        # Cosine similarity scores: (1, num_active)
         scores = torch.mm(q_norm, mem_norms.t()).squeeze(0)
 
         top_indices = torch.argsort(scores, descending=True)
@@ -164,7 +203,11 @@ class ProjectMemoryCartridge:
             score = float(scores[idx].item())
             if score < min_score:
                 break
-            selected_records.append(active_records[idx])
+            rec = active_records[idx]
+            # Update access statistics
+            rec.attributes.access_frequency += 1
+            rec.attributes.last_accessed_at = now
+            selected_records.append(rec)
             selected_vectors.append(mem_matrix[idx])
             if len(selected_records) >= top_k:
                 break
@@ -177,17 +220,21 @@ class ProjectMemoryCartridge:
 
     def save_cartridge(self, directory: str = "cartridges") -> str:
         """
-        Serializes the project memory to an SSD cartridge file with SHA-256 seal.
+        Serializes the project memory to SSD using an atomic write pattern
+        (.tmp file -> atomic rename) to prevent corruption from unexpected shutdowns.
         """
         os.makedirs(directory, exist_ok=True)
-        filepath = os.path.join(directory, f"{self.project_id}.qmem")
+        target_path = os.path.join(directory, f"{self.project_id}.qmem")
+        temp_path = f"{target_path}.tmp"
 
         payload = {
             "project_id": self.project_id,
             "canonical_dim": self.canonical_dim,
             "min_importance_threshold": self.min_importance_threshold,
+            "lifecycle_state": self.lifecycle_state.value,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "_counter": self._counter,
             "records": [r.model_dump() for r in self.records.values() if not r.is_tombstone],
         }
 
@@ -199,10 +246,12 @@ class ProjectMemoryCartridge:
             "payload": payload,
         }
 
-        with open(filepath, "w", encoding="utf-8") as f:
+        with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(cartridge_data, f, indent=2)
 
-        return filepath
+        # Atomic replacement: guarantees crash resilience
+        os.replace(temp_path, target_path)
+        return target_path
 
     @classmethod
     def load_cartridge(cls, filepath: str) -> "ProjectMemoryCartridge":
@@ -222,13 +271,16 @@ class ProjectMemoryCartridge:
         if stored_checksum != computed_checksum:
             raise ValueError(f"Integrity check failed for cartridge {filepath}")
 
+        state_str = payload.get("lifecycle_state", MemoryLifecycleState.ACTIVE.value)
         cartridge = cls(
             project_id=payload["project_id"],
             canonical_dim=payload["canonical_dim"],
             min_importance_threshold=payload.get("min_importance_threshold", 0.3),
+            lifecycle_state=MemoryLifecycleState(state_str),
         )
         cartridge.created_at = payload.get("created_at", time.time())
         cartridge.updated_at = payload.get("updated_at", time.time())
+        cartridge._counter = payload.get("_counter", 0)
 
         for rec_dict in payload.get("records", []):
             rec = ProjectMemoryRecord(**rec_dict)
@@ -236,21 +288,34 @@ class ProjectMemoryCartridge:
 
         return cartridge
 
+    def compact_storage(self, directory: str = "cartridges") -> Tuple[int, int]:
+        """
+        Physically rewrites the cartridge on SSD to reclaim storage from deleted records.
+        Returns (records_before, records_after).
+        """
+        before_count = len(self.records)
+        self.prune()
+        after_count = len(self.records)
+        self.save_cartridge(directory)
+        return before_count, after_count
+
     def merge_from(self, other: "ProjectMemoryCartridge") -> int:
         """
         Merges memories from another cartridge into this one (e.g. preparing for UNME fusion).
         Returns number of newly imported records.
         """
         imported_count = 0
+        existing_contents = {r.content for r in self.records.values() if not r.is_tombstone}
+
         for rec_id, rec in other.records.items():
             if rec.is_tombstone:
                 continue
-            # Avoid duplicate content if already present
-            existing_contents = {r.content for r in self.records.values()}
             if rec.content not in existing_contents:
-                new_id = f"{self.project_id}_merged_{rec.id}"
+                self._counter += 1
+                new_id = f"{self.project_id}_merged_{self._counter:06d}"
                 new_rec = rec.model_copy(update={"id": new_id})
                 self.records[new_id] = new_rec
+                existing_contents.add(rec.content)
                 imported_count += 1
 
         if imported_count > 0:
@@ -259,10 +324,11 @@ class ProjectMemoryCartridge:
 
     def purge_storage(self, directory: str = "cartridges") -> bool:
         """
-        Permanently destroys the physical cartridge file on SSD and clears memory.
+        Permanently destroys the physical cartridge file on SSD and clears memory structures.
         """
         filepath = os.path.join(directory, f"{self.project_id}.qmem")
         self.records.clear()
+        self.lifecycle_state = MemoryLifecycleState.DELETED
         if os.path.exists(filepath):
             os.remove(filepath)
             return True
