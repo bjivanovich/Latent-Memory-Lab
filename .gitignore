@@ -41,6 +41,10 @@ checkpoints/
 *.safetensors
 *.gguf
 
+# Cartridges and project storage
+cartridges/*
+!cartridges/.gitkeep
+
 # Experiment outputs and raw datasets
 experiments/results/*
 !experiments/results/.gitkeep
