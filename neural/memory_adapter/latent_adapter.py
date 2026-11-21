@@ -2,9 +2,10 @@
 Latent Memory Adapter for Qwen models.
 Directly interfaces internal hidden states with UNME canonical memory (768-dim)
 without adding any text tokens to the prompt context.
+Supports Qwen3.8-27B (d_model=5120) and Gyro-Coder / Flash-Next (d_model=2560, 4 Gated Residual branches).
 """
 
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Tuple, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -17,17 +18,25 @@ class LatentMemoryAdapter(nn.Module, BaseMemoryAdapter):
     Projects LLM intermediate hidden states (d_model) to canonical space (d_c=768),
     computes cross-attention against retrieved canonical memories in VRAM,
     and projects the result back to d_model for residual injection.
+
+    Supports:
+    - Standard single residual trunk (e.g. Qwen3.8-27B, d_model=5120, num_branches=1)
+    - Multi-branch Gated Residual (e.g. Gyro-Coder, d_model=2560, num_branches=4)
     """
 
     def __init__(
         self,
         d_model: int = 5120,
         d_c: int = 768,
-        init_gate_bias: float = -4.0,  # sigmoid(-4.0) ~ 0.018 (safe init)
+        num_branches: int = 1,
+        injection_variant: str = "shared",  # "shared" or "branch_conditioned"
+        init_gate_bias: float = -4.0,       # sigmoid(-4.0) ~ 0.018 (safe baseline init)
     ) -> None:
         super().__init__()
         self.d_model = d_model
         self.d_c = d_c
+        self.num_branches = num_branches
+        self.injection_variant = injection_variant
 
         # W_q: Projects hidden state to canonical query space
         self.w_q = nn.Linear(d_model, d_c, bias=False)
@@ -35,13 +44,32 @@ class LatentMemoryAdapter(nn.Module, BaseMemoryAdapter):
         # W_o: Projects attended memory representation back to model hidden dimension
         self.w_o = nn.Linear(d_c, d_model, bias=False)
 
-        # Learned gating parameter
-        self.gate_raw = nn.Parameter(torch.tensor([init_gate_bias], dtype=torch.float32))
+        if num_branches > 1 and injection_variant == "branch_conditioned":
+            # Per-branch learned gating for models with Gated Residual branches (Gyro-Coder)
+            self.branch_gates_raw = nn.Parameter(
+                torch.full((num_branches,), init_gate_bias, dtype=torch.float32)
+            )
+            self.gate_raw = None
+        else:
+            # Single scalar gate
+            self.gate_raw = nn.Parameter(torch.tensor([init_gate_bias], dtype=torch.float32))
+            self.branch_gates_raw = None
 
     @property
     def alpha(self) -> float:
-        """Effective gating coefficient bounded in [0, 1]."""
-        return float(torch.sigmoid(self.gate_raw).item())
+        """Effective scalar gating coefficient bounded in [0, 1]."""
+        if self.gate_raw is not None:
+            return float(torch.sigmoid(self.gate_raw).item())
+        elif self.branch_gates_raw is not None:
+            return float(torch.sigmoid(self.branch_gates_raw).mean().item())
+        return 0.0
+
+    @property
+    def branch_alphas(self) -> Optional[torch.Tensor]:
+        """Per-branch effective gating coefficients bounded in [0, 1]."""
+        if self.branch_gates_raw is not None:
+            return torch.sigmoid(self.branch_gates_raw)
+        return None
 
     def project_query(self, hidden_state: torch.Tensor) -> torch.Tensor:
         """
@@ -96,5 +124,7 @@ class LatentMemoryAdapter(nn.Module, BaseMemoryAdapter):
         return {
             "d_model": self.d_model,
             "d_c": self.d_c,
+            "num_branches": self.num_branches,
+            "injection_variant": self.injection_variant,
             "alpha": self.alpha,
         }

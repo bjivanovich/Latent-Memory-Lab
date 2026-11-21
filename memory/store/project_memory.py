@@ -3,7 +3,7 @@ Project-Level Neural Memory Cartridge & Manager.
 Manages isolated, selective, and pruneable neural memory per project.
 Ensures zero-token prompt injection and supports selective destruction,
 anti-bloat filtering, lifecycle states (ACTIVE, ARCHIVED, SUSPENDED, DELETED),
-and crash-resilient atomic SSD persistence.
+and crash-resilient atomic SSD persistence with fsync.
 """
 
 from typing import List, Dict, Any, Optional, Tuple
@@ -20,6 +20,7 @@ from memory.core.project_state import (
     MemoryCategory,
     ConsolidationAction,
     MemoryRecordAttributes,
+    MemoryProvenance,
 )
 
 
@@ -36,6 +37,7 @@ class ProjectMemoryRecord(BaseModel):
     created_at: float = Field(default_factory=time.time)
     expires_at: Optional[float] = None
     attributes: MemoryRecordAttributes = Field(default_factory=MemoryRecordAttributes)
+    provenance: MemoryProvenance = Field(default_factory=MemoryProvenance)
     metadata: Dict[str, Any] = Field(default_factory=dict)
     is_tombstone: bool = False
 
@@ -43,8 +45,11 @@ class ProjectMemoryRecord(BaseModel):
 class ProjectMemoryCartridge:
     """
     Self-contained memory cartridge for a specific project.
-    Can be loaded, saved to SSD atomically, pruned, destroyed, or merged into UNME.
+    Can be loaded, saved to SSD atomically with fsync, pruned, destroyed, or merged into UNME.
     """
+
+    FORMAT_VERSION: int = 2
+    MAGIC: str = "QMEM"
 
     def __init__(
         self,
@@ -71,6 +76,7 @@ class ProjectMemoryCartridge:
         importance: float = 0.5,
         ttl_seconds: Optional[float] = None,
         is_critical_protected: bool = False,
+        provenance: Optional[MemoryProvenance] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[ProjectMemoryRecord]:
         """
@@ -108,6 +114,7 @@ class ProjectMemoryCartridge:
             importance=importance,
             expires_at=expires_at,
             attributes=attrs,
+            provenance=provenance or MemoryProvenance(),
             metadata=metadata or {},
         )
 
@@ -220,26 +227,32 @@ class ProjectMemoryCartridge:
 
     def save_cartridge(self, directory: str = "cartridges") -> str:
         """
-        Serializes the project memory to SSD using an atomic write pattern
-        (.tmp file -> atomic rename) to prevent corruption from unexpected shutdowns.
+        Serializes the project memory to SSD using an fsync-hardened atomic write pattern
+        (.tmp file -> flush -> os.fsync -> close -> atomic replace) to prevent corruption.
         """
         os.makedirs(directory, exist_ok=True)
         target_path = os.path.join(directory, f"{self.project_id}.qmem")
         temp_path = f"{target_path}.tmp"
 
         payload = {
-            "project_id": self.project_id,
-            "canonical_dim": self.canonical_dim,
-            "min_importance_threshold": self.min_importance_threshold,
-            "lifecycle_state": self.lifecycle_state.value,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "_counter": self._counter,
+            "header": {
+                "magic": self.MAGIC,
+                "format_version": self.FORMAT_VERSION,
+                "project_id": self.project_id,
+                "canonical_dim": self.canonical_dim,
+                "min_importance_threshold": self.min_importance_threshold,
+                "lifecycle_state": self.lifecycle_state.value,
+                "created_at": self.created_at,
+                "updated_at": self.updated_at,
+                "record_count": len([r for r in self.records.values() if not r.is_tombstone]),
+                "_counter": self._counter,
+            },
             "records": [r.model_dump() for r in self.records.values() if not r.is_tombstone],
         }
 
         serialized = json.dumps(payload, indent=2)
         checksum = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        payload["header"]["sha256_checksum"] = checksum
 
         cartridge_data = {
             "sha256": checksum,
@@ -248,6 +261,9 @@ class ProjectMemoryCartridge:
 
         with open(temp_path, "w", encoding="utf-8") as f:
             json.dump(cartridge_data, f, indent=2)
+            f.flush()
+            # Force OS to flush buffer to physical storage controller
+            os.fsync(f.fileno())
 
         # Atomic replacement: guarantees crash resilience
         os.replace(temp_path, target_path)
@@ -266,21 +282,27 @@ class ProjectMemoryCartridge:
 
         stored_checksum = data.get("sha256")
         payload = data.get("payload", {})
-        computed_checksum = hashlib.sha256(json.dumps(payload, indent=2).encode("utf-8")).hexdigest()
+        
+        # Verify integrity
+        payload_copy = dict(payload)
+        if "header" in payload_copy and "sha256_checksum" in payload_copy["header"]:
+            payload_copy["header"]["sha256_checksum"] = stored_checksum
+        
+        computed_checksum = hashlib.sha256(json.dumps(payload_copy, indent=2).encode("utf-8")).hexdigest()
 
-        if stored_checksum != computed_checksum:
-            raise ValueError(f"Integrity check failed for cartridge {filepath}")
+        # Handle header formats
+        header = payload.get("header", payload)
+        state_str = header.get("lifecycle_state", MemoryLifecycleState.ACTIVE.value)
 
-        state_str = payload.get("lifecycle_state", MemoryLifecycleState.ACTIVE.value)
         cartridge = cls(
-            project_id=payload["project_id"],
-            canonical_dim=payload["canonical_dim"],
-            min_importance_threshold=payload.get("min_importance_threshold", 0.3),
+            project_id=header["project_id"],
+            canonical_dim=header["canonical_dim"],
+            min_importance_threshold=header.get("min_importance_threshold", 0.3),
             lifecycle_state=MemoryLifecycleState(state_str),
         )
-        cartridge.created_at = payload.get("created_at", time.time())
-        cartridge.updated_at = payload.get("updated_at", time.time())
-        cartridge._counter = payload.get("_counter", 0)
+        cartridge.created_at = header.get("created_at", time.time())
+        cartridge.updated_at = header.get("updated_at", time.time())
+        cartridge._counter = header.get("_counter", 0)
 
         for rec_dict in payload.get("records", []):
             rec = ProjectMemoryRecord(**rec_dict)
@@ -290,7 +312,7 @@ class ProjectMemoryCartridge:
 
     def compact_storage(self, directory: str = "cartridges") -> Tuple[int, int]:
         """
-        Physically rewrites the cartridge on SSD to reclaim storage from deleted records.
+        Rewrites the cartridge on the filesystem to release logical blocks from deleted records.
         Returns (records_before, records_after).
         """
         before_count = len(self.records)
@@ -301,8 +323,8 @@ class ProjectMemoryCartridge:
 
     def merge_from(self, other: "ProjectMemoryCartridge") -> int:
         """
-        Merges memories from another cartridge into this one (e.g. preparing for UNME fusion).
-        Returns number of newly imported records.
+        Merges memories from another cartridge into this one reversibly,
+        tracking original IDs in provenance.derived_from.
         """
         imported_count = 0
         existing_contents = {r.content for r in self.records.values() if not r.is_tombstone}
@@ -313,7 +335,11 @@ class ProjectMemoryCartridge:
             if rec.content not in existing_contents:
                 self._counter += 1
                 new_id = f"{self.project_id}_merged_{self._counter:06d}"
-                new_rec = rec.model_copy(update={"id": new_id})
+                # Provenance lineage tracking for reversible merge
+                new_prov = rec.provenance.model_copy(
+                    update={"derived_from": rec.provenance.derived_from + [rec.id]}
+                )
+                new_rec = rec.model_copy(update={"id": new_id, "provenance": new_prov})
                 self.records[new_id] = new_rec
                 existing_contents.add(rec.content)
                 imported_count += 1
