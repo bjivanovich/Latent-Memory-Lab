@@ -192,6 +192,54 @@ def test_memory_engine_facade_and_manifest_lifecycle(tmp_path: pathlib.Path) -> 
     assert active_flags["proj_a"] is False
 
 
+def test_memory_engine_ingest_file(tmp_path: pathlib.Path) -> None:
+    enc = _make_encoder()
+    reg_path = tmp_path / "registry.json"
+    cart_dir = tmp_path / "cart_ingest"
+    doc_path = tmp_path / "architecture_notes.md"
+    doc_path.write_text(
+        "# Deployment Notes\nWe moved the Redis cache to Valkey 8.0 on port 6380.\n",
+        encoding="utf-8",
+    )
+
+    def stub_cons(win_idx: int, total: int, living: str, window_text: str) -> Dict[str, Any]:
+        return {
+            "updates": [
+                {
+                    "action": "ADD",
+                    "decision_id": "cache_valkey_6380",
+                    "topic": "cache",
+                    "summary": "Switched cache to Valkey 8.0 on port 6380.",
+                }
+            ]
+        }
+
+    engine = MemoryEngine(
+        registry_path=reg_path,
+        default_project="ingest_proj",
+        encoder=enc,
+        autosave=False,
+        use_native_gate=False,
+        e5_gate_threshold=-1.0,
+    )
+    engine.register_project("ingest_proj", cart_dir)
+    report = engine.ingest_file(
+        doc_path=doc_path,
+        project="ingest_proj",
+        window_tokens=4000,
+        consolidator=stub_cons,
+    )
+    assert report.project_id == "ingest_proj"
+    assert report.active_decision_count == 1
+    assert report.raw_chunk_count >= 1
+    m = engine.get_manifest("ingest_proj")
+    assert m["tiers"]["tier2a_atomic"]["active_count"] == 1
+    assert m["tiers"]["tier3_raw_vault"]["chunk_count"] >= 1
+    q_res = engine.query("Which port does Valkey 8.0 cache use?", project="ingest_proj")
+    assert q_res.triggered is True
+    assert "6380" in q_res.formatted_prompt
+
+
 def test_export_unme_memory_sdk(tmp_path: pathlib.Path) -> None:
     out = tmp_path / "unme_sdk"
     summary = export_sdk(out, registry_path=None)
@@ -200,6 +248,7 @@ def test_export_unme_memory_sdk(tmp_path: pathlib.Path) -> None:
     assert (out / "memory/engine.py").exists()
     assert (out / "memory/manifest.py").exists()
     assert (out / "memory/retrieval/native_gate_client.py").exists()
+    assert (out / "memory/retrieval/uncertainty_probe.py").exists()
     assert (out / "tools/memory_proxy_server.py").exists()
     assert (out / "README.md").exists()
     assert not (out / "benchmarks").exists()

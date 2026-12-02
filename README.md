@@ -8,7 +8,7 @@ Latent-Memory-Lab (formerly `Qwen-Memory-Lab`) is an open research and engineeri
 
 ## Key Empirical Findings (No Hype, Measured on RTX 3090)
 
-Before designing the final architecture, we tested pure latent-space injection directly against hybrid latent-gated retrieval on frozen quantized GGUF models ([ADR-001](docs/experiments/ADR-001-latent-routing-vs-single-vector-injection.md), [ADR-002](docs/experiments/ADR-002-autonomous-long-doc-ingestion-and-3-stage-routing.md)):
+Before designing the final architecture, we tested pure latent-space injection directly against hybrid latent-gated retrieval and epistemic uncertainty probing on frozen quantized GGUF models ([ADR-001](docs/experiments/ADR-001-latent-routing-vs-single-vector-injection.md), [ADR-002](docs/experiments/ADR-002-autonomous-long-doc-ingestion-and-3-stage-routing.md), [ADR-003](docs/experiments/ADR-003-uncertainty-probe-and-adaptive-escalation.md)):
 
 1. **Pure single-vector latent injection fails on exact recall (`2.3%`):**
    - Adding a single projected vector `delta_h` directly into an intermediate residual layer (`L5` or `L16`) consumes `0` tokens and `0` KV cache, and runs cleanly on GPU, **but a single 768-dim vector cannot carry exact identifiers** (port numbers, file paths, symbol names, error codes). On live GGUF evaluation it recovered only `~2.3%` of oracle NLL.
@@ -17,10 +17,13 @@ Before designing the final architecture, we tested pure latent-space injection d
 3. **One shared cartridge works across completely different model architectures:**
    - Because all cartridges live in a model-agnostic 768-dim fp16 vector space, the **exact same memory cartridge** works seamlessly across:
      - **Qwen3.8-27B Dense** (layer 14, `d_model=5120`, 15.7 MB `.qmlw`)
-     - **Gyro-Coder MoE** (4-branch Hyper-Connections layer 14 `hc_out-14`, `d_model=2560`, 7.9 MB `.qmlw`)
+     - **Gyro-Coder MoE** (4-branch Hyper-Connections layer 14 `hc_combine-14`, `d_model=2560`, 7.9 MB `.qmlw`)
      - **Inkling 2 Mini** (hybrid/recurrent layer 5, `d_model=2304`, 7.1 MB `.qmlw`)
 4. **CUDA-Graph-safe dynamic C++ hook (`0%` `tok/s` penalty):**
-   - In `llamAmpere-Ultra`, `llama_set_eval_callback()` attaches `cb_eval` **only** during the single `/qml/gate` forward pass (`~100–134 ms` on RTX 3090) and detaches it immediately afterward, keeping CUDA Graphs (`GGML_CUDA_GRAPH_OPT=1`) 100% active during normal token generation (`99.7 tok/s` before gate -> `100.7 tok/s` after gate).
+   - In `llamAmpere-Ultra`, `llama_set_eval_callback()` attaches `cb_eval` **only** during the single `/qml/gate` forward pass (`~97-134 ms` on RTX 3090) and detaches it immediately afterward, keeping CUDA Graphs (`GGML_CUDA_GRAPH_OPT=1`) 100% active during normal token generation (`99.7 tok/s` before gate -> `100.7 tok/s` after gate).
+5. **Zero-extra-pass epistemic uncertainty probe (`q_hat`) + adaptive Tier-3 escalation ([ADR-003](docs/experiments/ADR-003-uncertainty-probe-and-adaptive-escalation.md)):**
+   - A 768-dim linear probe (`ResidualUncertaintyProbe`, `< 0.01 ms` on the `q_hat` vector already returned by `/qml/gate`) cleanly separates pretraining facts from vague private questions with zero entity names: **`0.9575` (Inkling), `1.0000` (Qwen3.8-27B), `0.9775` (Gyro-Coder)** OOF AUROC — and transfers **zero-shot (`0.9200 / 1.0000 / 0.9511` AUROC)** to unseen phrasing-inverted adversarial queries (first-person general CS vs impersonal private facts).
+   - For Stage-2 -> Stage-3, `TokenEntropyMonitor` inspects opening content-token entropy (filtering `<|message_model|>`, `<|content_thinking|>`, `<think>`, `<|channel>`) via head-buffered SSE/non-SSE streaming: queries resolved by Tier-2A stop immediately (saving ~400-634 raw tokens), while uncertain openings (`H > threshold`) escalate seamlessly to Tier-2A+3 before a single token reaches the client.
 
 ---
 
@@ -85,7 +88,9 @@ Before designing the final architecture, we tested pure latent-space injection d
 | **Native C++ `/qml/gate` Latency + CUDA Graph Speed** | Warm GPU capture `99–134 ms`; Inkling 2 Mini generation `99.7 tok/s` before gate -> **`100.7 tok/s` after gate** (`0%` slowdown) | `tools/server/server-qml.h` |
 | **Native KV/Recurrent State Restore (`llama_state_seq_set_data`)** | `13.3 ms` (Inkling 2 Mini), `28.1 ms` (Gyro-Coder MoE), `38.0 ms` (Qwen3.8-27B) | `tools/qml-eval/qml-eval.cpp` |
 | **Fast Low-VRAM Consolidator (`Inkling-2-Mini IQ4_XS`, ~2.8 GB VRAM)** | Mean **`7.08 s`** per window (**`2.93x` faster** than Qwen3.8-27B's `20.75 s`), `3/3` valid JSON, `6/6` exact facts | `benchmarks/hybrid_memory/benchmark_inkling_consolidator.py` |
-| **Automated Unit & HTTP Integration Suite** | **55/55 `pytest` passing** | `tests/` |
+| **ADR-003 Residual Uncertainty Probe (`q_hat`, zero extra pass)** | 60-query OOF AUROC: **`0.9575`** (Inkling), **`1.0000`** (Qwen3.8), **`0.9775`** (Gyro-Coder); Zero-shot phrasing-inverted Adv30 AUROC: **`0.9200 / 1.0000 / 0.9511`** | [ADR-003](docs/experiments/ADR-003-uncertainty-probe-and-adaptive-escalation.md) |
+| **ADR-003 Adaptive Tier-2A -> Tier-3 Escalation (Live E2E Qwen3.8)** | General 1st-person abstains (`0` tok, `p_unc=0.09`); clear query stops at Tier-2A (`H=0.12`, `668` tok); ambiguous query escalates (`H=0.82 > 0.50`, `610 -> 1010` tok) in both non-stream & head-buffered SSE | `verify_adr003_live_proxy.py` |
+| **Automated Unit & HTTP Integration Suite** | **60/60 `pytest` passing** | `tests/` |
 
 ---
 
@@ -119,6 +124,9 @@ Keep your existing client URL (`8080`, `8085`, or `18000`) unchanged — the lau
 
 # Experimental Rolling Window mode (keep [system] + long-term memory + last 6 turns only)
 .\run-atx-swift-27b.ps1 -RollingWindow 6
+
+# Optional ADR-003 epistemic probe + adaptive Tier-2A -> Tier-3 escalation
+.\run-atx-swift-27b.ps1 -UseUncertaintyProbe -AdaptiveTier3Threshold 0.50
 
 # Raw llama-server without memory proxy
 .\run-atx-swift-27b.ps1 -NoMemory
@@ -207,17 +215,18 @@ Latent-Memory-Lab/
 |       |-- three_stage_retriever.py # Dual Gate, Tier-2A/2B/3 ranking, Multi-Topic RRF
 |       |-- multi_project_router.py  # Strict isolation + read-only cross-project hub
 |       |-- cartridge_editor.py      # Atomic CRUD + PINNED protection + reversible history
-|       `-- native_gate_client.py    # Client for llamAmpere-Ultra C++ /qml/gate
+|       |-- native_gate_client.py    # Client for llamAmpere-Ultra C++ /qml/gate
+|       `-- uncertainty_probe.py     # ADR-003 768-dim q_hat probe & TokenEntropyMonitor
 |-- tools/
-|   |-- memory_proxy_server.py       # OpenAI-compatible SSE/non-SSE transparent proxy
+|   |-- memory_proxy_server.py       # OpenAI-compatible SSE/non-SSE transparent proxy (+ adaptive Tier-3)
 |   |-- query_memory_cli.py          # Interactive / single-shot CLI
-|   `-- export_unme_memory_sdk.py    # Clean 27-file runtime exporter -> dist/unme_memory_sdk/
+|   `-- export_unme_memory_sdk.py    # Clean 28-file runtime exporter -> dist/unme_memory_sdk/
 |-- training/                        # Hybrid dataset builder & .qmlw Stage-1 router training
 |-- benchmarks/hybrid_memory/        # Live RTX 3090 verification & benchmark suites
-|-- tests/                           # 55 automated unit & HTTP integration tests
+|-- tests/                           # 60 automated unit & HTTP integration tests
 `-- docs/
-    |-- ROADMAP_MEMORY_ENGINE.md     # 5/5 completed roadmap milestones
-    `-- experiments/                 # ADR-001 & ADR-002 empirical reports
+    |-- ROADMAP_MEMORY_ENGINE.md     # 5/5 completed roadmap milestones + ADR-003
+    `-- experiments/                 # ADR-001, ADR-002 & ADR-003 empirical reports
 ```
 
 Export the clean, benchmark-free runtime SDK for external integration (e.g. `UNME`):
@@ -235,3 +244,4 @@ pytest -q
 - [docs/ROADMAP_MEMORY_ENGINE.md](docs/ROADMAP_MEMORY_ENGINE.md) — Completed engineering roadmap
 - [docs/experiments/ADR-001-latent-routing-vs-single-vector-injection.md](docs/experiments/ADR-001-latent-routing-vs-single-vector-injection.md) — Latent routing vs single-vector injection analysis
 - [docs/experiments/ADR-002-autonomous-long-doc-ingestion-and-3-stage-routing.md](docs/experiments/ADR-002-autonomous-long-doc-ingestion-and-3-stage-routing.md) — 3-stage retrieval & 50-question audit
+- [docs/experiments/ADR-003-uncertainty-probe-and-adaptive-escalation.md](docs/experiments/ADR-003-uncertainty-probe-and-adaptive-escalation.md) — Residual `q_hat` uncertainty probe, adversarial phrasing validation & adaptive Tier-3 escalation

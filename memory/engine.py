@@ -269,9 +269,13 @@ class MemoryEngine:
         ingestor = AutoMemoryIngestor(
             encoder=self.hub.encoder,
             consolidator=eff_cons,
-            window_tokens=window_tokens,
+            window_token_budget=window_tokens,
         )
-        report = ingestor.ingest_file(doc_path=doc_path, out_dir=cdir)
+        report, _, _, _ = ingestor.ingest_file(
+            file_path=doc_path,
+            project_id=pid,
+            output_dir=cdir,
+        )
         self.hub.invalidate_project(pid)
         self._refresh_manifest(pid)
         return report

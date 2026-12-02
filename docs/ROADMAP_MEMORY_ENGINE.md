@@ -2,7 +2,7 @@
 
 Saved backlog of the 5 remaining engineering tasks to finalize the memory engine before migrating clean production modules to `D:\unme`.
 
-## Current Validated Baseline (48/48 pytest passing - ALL 5/5 ROADMAP TASKS DONE)
+## Current Validated Baseline (60/60 pytest passing - ALL 5/5 ROADMAP TASKS + ADR-003 DONE)
 - Multi-architecture latent routing adapters (`.qmlw`, 7-15 MB) validated live on RTX 3090 for Inkling 2 Mini, Qwen3.8-27B, and Gyro-Coder MoE (4-branch HC + `prism.hadamard` fix).
 - 100% native KV/recurrent state restore (`llama_state_seq_set_data`): 13.3 ms (Inkling), 28.1 ms (Gyro-Coder), 38.0 ms (Qwen3.8).
 - Autonomous two-stage windowed ingestion (`AutoMemoryIngestor`): Step A Raw Vault + Step B bounded compact index (`<=2,200` tokens) + automatic retry and bisection on parse error / HTTP 400.
