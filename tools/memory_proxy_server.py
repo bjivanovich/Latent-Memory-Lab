@@ -58,6 +58,10 @@ from memory.retrieval.multi_project_router import (
     parse_model_project_spec,
 )
 from memory.retrieval.native_gate_client import NativeQmlGateClient
+from memory.retrieval.uncertainty_probe import (
+    ResidualUncertaintyProbe,
+    TokenEntropyMonitor,
+)
 
 
 def _strip_leading_think(text: str) -> str:
@@ -98,6 +102,25 @@ def _accumulate_sse_delta(
                     slot["function"]["arguments"] += fn["arguments"]
     except Exception:
         return
+
+
+def _extract_sse_logprobs(line_bytes: bytes) -> List[Dict[str, Any]]:
+    line = line_bytes.decode("utf-8", errors="ignore").strip()
+    if not line.startswith("data:"):
+        return []
+    data_str = line[5:].strip()
+    if not data_str or data_str == "[DONE]":
+        return []
+    try:
+        ev = json.loads(data_str)
+        choices = ev.get("choices") or []
+        if not choices:
+            return []
+        lp = choices[0].get("logprobs") or {}
+        content = lp.get("content")
+        return content if isinstance(content, list) else []
+    except Exception:
+        return []
 
 
 def _combine_assistant_reply(content_raw: str, tool_calls: Any) -> str:
@@ -204,6 +227,9 @@ def create_proxy_handler(
     watcher: Optional[WorkspaceWatcher] = None,
     active_counter: Optional[List[int]] = None,
     rolling_window: int = 0,
+    adaptive_tier3_threshold: float = 0.0,
+    adaptive_tier3_window: int = 12,
+    adaptive_tier3_raw_k: int = 2,
     verbose: bool = True,
 ):
     parsed_up = urllib.parse.urlparse(upstream_url)
@@ -299,6 +325,11 @@ def create_proxy_handler(
                         "registered_projects": list(hub.entries.keys()),
                         "autosave_enabled": bool(writer and writer.enabled),
                         "native_qml_gate": bool(gate_client and gate_client.is_available),
+                        "uncertainty_probe_loaded": bool(
+                            gate_client and gate_client.uncertainty_probe is not None
+                        ),
+                        "adaptive_tier3_threshold": float(adaptive_tier3_threshold),
+                        "adaptive_tier3_window": int(adaptive_tier3_window),
                         "rolling_window_turns": int(rolling_window),
                     },
                 )
@@ -718,13 +749,22 @@ def create_proxy_handler(
                     "rolling_window_turns": int(rolling_window),
                     "rolling_window_evicted_messages": evicted_count,
                     "rolling_window_kept_messages": len(messages) if isinstance(messages, list) else 0,
+                    "tier3_escalated": False,
                 }
+                orig_messages = messages
+                u_idx = -1
+                u_text = ""
+                c_res = None
+                can_escalate = False
                 if isinstance(messages, list):
                     u_idx, u_text = _extract_last_user_text(messages)
                     raw_user_text = u_text
                     if u_idx >= 0 and u_text.strip():
                         t0 = time.perf_counter()
                         stage1_null_prob: Optional[float] = None
+                        raw_native_null_prob: Optional[float] = None
+                        unc_score: Optional[float] = None
+                        unc_prob: Optional[float] = None
                         native_gate_ms = 0.0
                         native_gate_layer = -1
                         if gate_client is not None and gate_client.is_available:
@@ -732,14 +772,23 @@ def create_proxy_handler(
                             p_vecs = p_ret.atomic_vecs if p_ret is not None else None
                             probe = gate_client.probe_query(u_text, atomic_vecs=p_vecs)
                             if probe.available:
-                                stage1_null_prob = probe.null_prob
+                                raw_native_null_prob = probe.null_prob
+                                stage1_null_prob = (
+                                    probe.effective_null_prob
+                                    if probe.effective_null_prob is not None
+                                    else probe.null_prob
+                                )
+                                unc_score = probe.uncertainty_score
+                                unc_prob = probe.uncertainty_prob
                                 native_gate_ms = round(probe.capture_ms, 2)
                                 native_gate_layer = probe.query_layer
+                        init_raw_k = 0 if adaptive_tier3_threshold > 0.0 else 1
                         c_res = hub.retrieve_for_turn(
                             query=u_text,
                             primary_project=primary_proj,
                             extra_readonly=extra_refs,
                             stage1_null_prob=stage1_null_prob,
+                            top_k_primary_raw=init_raw_k,
                             conversation_id=conv_id or None,
                             conversation_scope=conv_scope,
                         )
@@ -757,6 +806,11 @@ def create_proxy_handler(
                             "native_gate_null_prob": round(stage1_null_prob, 4)
                             if stage1_null_prob is not None
                             else None,
+                            "native_gate_raw_null_prob": round(raw_native_null_prob, 4)
+                            if raw_native_null_prob is not None
+                            else None,
+                            "uncertainty_score": unc_score,
+                            "uncertainty_prob": unc_prob,
                             "native_gate_ms": native_gate_ms,
                             "native_gate_layer": native_gate_layer,
                             "reference_projects_hit": list(c_res.reference_results.keys()),
@@ -765,11 +819,14 @@ def create_proxy_handler(
                             "rolling_window_turns": int(rolling_window),
                             "rolling_window_evicted_messages": evicted_count,
                             "rolling_window_kept_messages": len(messages),
+                            "tier3_escalated": False,
                         }
                         if c_res.triggered:
                             body["messages"] = _inject_memory_into_messages(
                                 messages, u_idx, c_res.formatted_prompt
                             )
+                            if adaptive_tier3_threshold > 0.0:
+                                can_escalate = True
                         if verbose:
                             sys.stderr.write(
                                 f"[MemoryProxy] proj={primary_proj} triggered={c_res.triggered} "
@@ -779,7 +836,37 @@ def create_proxy_handler(
 
                 body["model"] = base_model
                 is_stream = bool(body.get("stream", False))
+                esc_base_body = dict(body)
+                if can_escalate:
+                    body = dict(body)
+                    body["logprobs"] = True
+                    body["top_logprobs"] = max(int(body.get("top_logprobs") or 0), 20)
                 fwd_bytes = json.dumps(body).encode("utf-8")
+
+                def _build_escalated_bytes() -> bytes:
+                    esc_res = hub.retrieve_for_turn(
+                        query=u_text,
+                        primary_project=primary_proj,
+                        extra_readonly=extra_refs,
+                        stage1_null_prob=0.0,
+                        top_k_primary_raw=max(1, int(adaptive_tier3_raw_k)),
+                        conversation_id=conv_id or None,
+                        conversation_scope=conv_scope,
+                    )
+                    memory_meta["tier3_escalated"] = True
+                    memory_meta["tier2a_memory_tokens"] = memory_meta["total_memory_tokens"]
+                    memory_meta["total_memory_tokens"] = esc_res.total_memory_tokens
+                    esc_body = dict(esc_base_body)
+                    esc_body["messages"] = _inject_memory_into_messages(
+                        orig_messages, u_idx, esc_res.formatted_prompt
+                    )
+                    if verbose:
+                        sys.stderr.write(
+                            f"[MemoryProxy] Adaptive Tier-3 Escalation on '{primary_proj}': "
+                            f"H={memory_meta.get('tier2a_opening_entropy')} > {adaptive_tier3_threshold} "
+                            f"(mem_tok {memory_meta['tier2a_memory_tokens']} -> {esc_res.total_memory_tokens})\n"
+                        )
+                    return json.dumps(esc_body).encode("utf-8")
 
                 with inflight_lock:
                     inflight[0] += 1
@@ -797,6 +884,54 @@ def create_proxy_handler(
                     up_resp = conn.getresponse()
 
                     if is_stream:
+                        buffered_chunks: List[bytes] = []
+                        if can_escalate and up_resp.status == 200:
+                            mon = TokenEntropyMonitor(
+                                threshold=adaptive_tier3_threshold,
+                                window_tokens=adaptive_tier3_window,
+                            )
+                            head_line_buf = b""
+                            stream_eof = False
+                            while not mon.window_complete:
+                                chunk = (
+                                    up_resp.read1(4096)
+                                    if hasattr(up_resp, "read1")
+                                    else up_resp.read(4096)
+                                )
+                                if not chunk:
+                                    stream_eof = True
+                                    break
+                                buffered_chunks.append(chunk)
+                                head_line_buf += chunk
+                                while b"\n" in head_line_buf:
+                                    line_b, head_line_buf = head_line_buf.split(b"\n", 1)
+                                    lps = _extract_sse_logprobs(line_b)
+                                    if lps:
+                                        mon.feed_logprobs(lps)
+                            if stream_eof and head_line_buf:
+                                lps = _extract_sse_logprobs(head_line_buf)
+                                if lps:
+                                    mon.feed_logprobs(lps)
+                            ev = mon.evaluate(final=stream_eof)
+                            memory_meta["tier2a_opening_entropy"] = ev.mean_entropy
+                            memory_meta["tier2a_peak_entropy"] = ev.max_entropy
+                            memory_meta["tier2a_content_tokens_checked"] = ev.n_content_tokens
+                            if ev.should_escalate:
+                                conn.close()
+                                buffered_chunks.clear()
+                                esc_bytes = _build_escalated_bytes()
+                                conn = _open_upstream()
+                                conn.request(
+                                    "POST",
+                                    self.path,
+                                    body=esc_bytes,
+                                    headers={
+                                        "Content-Type": "application/json",
+                                        "Content-Length": str(len(esc_bytes)),
+                                    },
+                                )
+                                up_resp = conn.getresponse()
+
                         self.send_response(up_resp.status)
                         self.send_header("Content-Type", up_resp.getheader("Content-Type", "text/event-stream"))
                         self.send_header("Cache-Control", "no-cache")
@@ -804,10 +939,19 @@ def create_proxy_handler(
                         self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("X-QML-Memory-Triggered", str(memory_meta["triggered"]).lower())
                         self.send_header("X-QML-Memory-Tokens", str(memory_meta["total_memory_tokens"]))
+                        self.send_header("X-QML-Tier3-Escalated", str(memory_meta["tier3_escalated"]).lower())
                         self.end_headers()
                         sse_buf = b""
                         assistant_parts: List[str] = []
                         sse_tool_calls: Dict[int, Dict[str, Any]] = {}
+                        for bchunk in buffered_chunks:
+                            self.wfile.write(bchunk)
+                            self.wfile.flush()
+                            if writer is not None and up_resp.status == 200 and raw_user_text:
+                                sse_buf += bchunk
+                                while b"\n" in sse_buf:
+                                    line_b, sse_buf = sse_buf.split(b"\n", 1)
+                                    _accumulate_sse_delta(line_b, assistant_parts, sse_tool_calls)
                         while True:
                             chunk = up_resp.read(4096)
                             if not chunk:
@@ -832,6 +976,38 @@ def create_proxy_handler(
                         resp_bytes = up_resp.read()
                         try:
                             resp_obj = json.loads(resp_bytes.decode("utf-8"))
+                            if can_escalate and up_resp.status == 200 and isinstance(resp_obj, dict):
+                                choices = resp_obj.get("choices") or []
+                                lps = (
+                                    (choices[0].get("logprobs") or {}).get("content") or []
+                                    if choices
+                                    else []
+                                )
+                                mon = TokenEntropyMonitor(
+                                    threshold=adaptive_tier3_threshold,
+                                    window_tokens=adaptive_tier3_window,
+                                )
+                                mon.feed_logprobs(lps)
+                                ev = mon.evaluate(final=True)
+                                memory_meta["tier2a_opening_entropy"] = ev.mean_entropy
+                                memory_meta["tier2a_peak_entropy"] = ev.max_entropy
+                                memory_meta["tier2a_content_tokens_checked"] = ev.n_content_tokens
+                                if ev.should_escalate:
+                                    conn.close()
+                                    esc_bytes = _build_escalated_bytes()
+                                    conn = _open_upstream()
+                                    conn.request(
+                                        "POST",
+                                        self.path,
+                                        body=esc_bytes,
+                                        headers={
+                                            "Content-Type": "application/json",
+                                            "Content-Length": str(len(esc_bytes)),
+                                        },
+                                    )
+                                    up_resp = conn.getresponse()
+                                    resp_bytes = up_resp.read()
+                                    resp_obj = json.loads(resp_bytes.decode("utf-8"))
                             if isinstance(resp_obj, dict):
                                 if writer is not None and up_resp.status == 200 and raw_user_text:
                                     choices = resp_obj.get("choices") or []
@@ -855,6 +1031,7 @@ def create_proxy_handler(
                         self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("X-QML-Memory-Triggered", str(memory_meta["triggered"]).lower())
                         self.send_header("X-QML-Memory-Tokens", str(memory_meta["total_memory_tokens"]))
+                        self.send_header("X-QML-Tier3-Escalated", str(memory_meta["tier3_escalated"]).lower())
                         self.end_headers()
                         self.wfile.write(resp_bytes)
                 except Exception as exc:
@@ -894,6 +1071,30 @@ def main() -> None:
     parser.add_argument("--disable-watcher", action="store_true")
     parser.add_argument("--disable-autosave", action="store_true")
     parser.add_argument("--disable-native-gate", action="store_true")
+    parser.add_argument(
+        "--uncertainty-probe",
+        type=str,
+        default="",
+        help="Optional path to an ADR-003 ResidualUncertaintyProbe JSON file (768-dim q_hat probe)",
+    )
+    parser.add_argument(
+        "--uncertainty-probe-weight",
+        type=float,
+        default=1.0,
+        help="Weight in [0,1] for ResidualUncertaintyProbe vs native bank null_prob (default 1.0)",
+    )
+    parser.add_argument(
+        "--adaptive-tier3-threshold",
+        type=float,
+        default=0.0,
+        help="Optional ADR-003 opening-token entropy threshold for Tier-2A -> Tier-3 escalation (0=disabled, e.g. 0.50 for Qwen3.8)",
+    )
+    parser.add_argument(
+        "--adaptive-tier3-window",
+        type=int,
+        default=12,
+        help="Opening content tokens inspected before deciding Tier-3 escalation (default 12)",
+    )
     args = parser.parse_args()
 
     hub = MultiProjectMemoryHub(args.registry)
@@ -910,7 +1111,20 @@ def main() -> None:
     watcher = None if args.disable_watcher else WorkspaceWatcher(hub=hub, interval_sec=args.watch_interval, verbose=True)
     if watcher is not None:
         watcher.start()
-    gate_client = None if args.disable_native_gate else NativeQmlGateClient(args.upstream)
+    loaded_probe = (
+        ResidualUncertaintyProbe.load(args.uncertainty_probe)
+        if args.uncertainty_probe
+        else None
+    )
+    gate_client = (
+        None
+        if args.disable_native_gate
+        else NativeQmlGateClient(
+            args.upstream,
+            uncertainty_probe=loaded_probe,
+            uncertainty_probe_weight=args.uncertainty_probe_weight,
+        )
+    )
     if gate_client is not None:
         gate_client.check_status()
     handler_cls = create_proxy_handler(
@@ -922,17 +1136,25 @@ def main() -> None:
         watcher=watcher,
         active_counter=active_counter,
         rolling_window=max(0, int(args.rolling_window)),
+        adaptive_tier3_threshold=max(0.0, float(args.adaptive_tier3_threshold)),
+        adaptive_tier3_window=max(1, int(args.adaptive_tier3_window)),
         verbose=True,
     )
     server = ThreadingHTTPServer((args.host, args.port), handler_cls)
     rw_label = f"ON (last {args.rolling_window} turns)" if args.rolling_window > 0 else "OFF (full history)"
+    t3_label = (
+        f"ON (H>{args.adaptive_tier3_threshold:.2f}, win={args.adaptive_tier3_window})"
+        if args.adaptive_tier3_threshold > 0.0
+        else "OFF (static)"
+    )
     print(
         f"[MemoryProxy] Listening on http://{args.host}:{args.port} -> upstream {args.upstream}\n"
         f"[MemoryProxy] Default project: {args.default_project} | Registered: {list(hub.entries.keys())}\n"
         f"[MemoryProxy] Auto-save: {'ON' if writer.enabled else 'OFF'} "
         f"(every {args.autosave_turns} turns or {args.autosave_tokens} tokens, past-chat backfill ON) | "
-        f"Rolling Window: {rw_label} | "
-        f"Native C++ Gate: {'ON' if (gate_client and gate_client.is_available) else 'FALLBACK (Dual E5+Entity)'} | "
+        f"Rolling Window: {rw_label} | Adaptive Tier-3: {t3_label} | "
+        f"Native C++ Gate: {'ON' if (gate_client and gate_client.is_available) else 'FALLBACK (Dual E5+Entity)'} "
+        f"(Probe: {'ON' if loaded_probe is not None else 'OFF'}) | "
         f"Tier-2B Watcher: {'ON' if watcher is not None else 'OFF'}\n"
         f"[MemoryProxy] Paseo / OpenAI base URL: http://{args.host}:{args.port}/v1",
         flush=True,

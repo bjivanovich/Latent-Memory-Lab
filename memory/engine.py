@@ -31,6 +31,7 @@ from memory.retrieval.multi_project_router import (
     MultiProjectMemoryHub,
 )
 from memory.retrieval.native_gate_client import NativeQmlGateClient
+from memory.retrieval.uncertainty_probe import ResidualUncertaintyProbe
 from training.datasets.builder import CanonicalTextEncoder
 
 
@@ -53,6 +54,9 @@ class MemoryEngine:
         use_native_gate: bool = True,
         null_threshold: float = 0.50,
         e5_gate_threshold: float = 0.830,
+        uncertainty_probe: Optional[ResidualUncertaintyProbe] = None,
+        uncertainty_probe_path: Optional[str | pathlib.Path] = None,
+        uncertainty_probe_weight: float = 1.0,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.hub = MultiProjectMemoryHub(
@@ -70,9 +74,35 @@ class MemoryEngine:
             flush_turn_threshold=autosave_turns,
             enabled=autosave,
         )
+        resolved_probe = uncertainty_probe
+        if resolved_probe is None and uncertainty_probe_path:
+            resolved_probe = ResidualUncertaintyProbe.load(uncertainty_probe_path)
         self.gate_client: Optional[NativeQmlGateClient] = (
-            NativeQmlGateClient(self.upstream_url) if use_native_gate else None
+            NativeQmlGateClient(
+                self.upstream_url,
+                uncertainty_probe=resolved_probe,
+                uncertainty_probe_weight=uncertainty_probe_weight,
+            )
+            if use_native_gate
+            else None
         )
+
+    def attach_uncertainty_probe(
+        self,
+        probe_or_path: Optional[ResidualUncertaintyProbe | str | pathlib.Path],
+        weight: Optional[float] = None,
+    ) -> None:
+        """Attach, replace, or clear the ADR-003 residual uncertainty probe on the native gate client."""
+        if self.gate_client is None:
+            return
+        if probe_or_path is None:
+            self.gate_client.set_uncertainty_probe(None, weight=weight)
+        elif isinstance(probe_or_path, ResidualUncertaintyProbe):
+            self.gate_client.set_uncertainty_probe(probe_or_path, weight=weight)
+        else:
+            self.gate_client.set_uncertainty_probe(
+                ResidualUncertaintyProbe.load(probe_or_path), weight=weight
+            )
 
     def _resolve_project(self, project: Optional[str]) -> str:
         return (project or self.active_project).strip().lower()
@@ -172,7 +202,11 @@ class MemoryEngine:
             p_vecs = p_ret.atomic_vecs if p_ret is not None else None
             probe = self.gate_client.probe_query(text, atomic_vecs=p_vecs)
             if probe.available:
-                stage1_null_prob = probe.null_prob
+                stage1_null_prob = (
+                    probe.effective_null_prob
+                    if probe.effective_null_prob is not None
+                    else probe.null_prob
+                )
 
         return self.hub.retrieve_for_turn(
             query=text,

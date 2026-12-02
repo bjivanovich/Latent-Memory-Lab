@@ -43,6 +43,7 @@ PRODUCTION_FILES: List[str] = [
     "memory/retrieval/multi_project_router.py",
     "memory/retrieval/native_gate_client.py",
     "memory/retrieval/three_stage_retriever.py",
+    "memory/retrieval/uncertainty_probe.py",
     "memory/store/__init__.py",
     "memory/store/in_memory.py",
     "memory/store/memory_consolidator.py",

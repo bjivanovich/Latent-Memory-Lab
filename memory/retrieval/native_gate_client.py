@@ -17,28 +17,52 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 
+from memory.retrieval.uncertainty_probe import ResidualUncertaintyProbe
+
 
 @dataclass
 class NativeGateProbe:
     available: bool = False
     null_prob: Optional[float] = None
+    effective_null_prob: Optional[float] = None
     capture_ms: float = 0.0
     query_layer: int = -1
     n_tokens: int = 0
     best_slot: int = -1
     best_prob: float = 0.0
+    uncertainty_score: Optional[float] = None
+    uncertainty_prob: Optional[float] = None
+    uncertainty_triggered: Optional[bool] = None
+    q_hat: Optional[np.ndarray] = None
     error: str = ""
 
 
 class NativeQmlGateClient:
     """Zero-dependency HTTP client for `llama-server`'s native `/qml/gate` endpoint."""
 
-    def __init__(self, upstream_url: str, timeout_sec: float = 15.0) -> None:
+    def __init__(
+        self,
+        upstream_url: str,
+        timeout_sec: float = 15.0,
+        uncertainty_probe: Optional[ResidualUncertaintyProbe] = None,
+        uncertainty_probe_weight: float = 1.0,
+    ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.timeout_sec = timeout_sec
+        self.uncertainty_probe: Optional[ResidualUncertaintyProbe] = uncertainty_probe
+        self.uncertainty_probe_weight: float = float(np.clip(uncertainty_probe_weight, 0.0, 1.0))
         self._status_checked = False
         self._loaded = False
         self._meta: Dict[str, Any] = {}
+
+    def set_uncertainty_probe(
+        self,
+        probe: Optional[ResidualUncertaintyProbe],
+        weight: Optional[float] = None,
+    ) -> None:
+        self.uncertainty_probe = probe
+        if weight is not None:
+            self.uncertainty_probe_weight = float(np.clip(weight, 0.0, 1.0))
 
     def check_status(self, force: bool = False) -> Dict[str, Any]:
         if self._status_checked and not force:
@@ -72,10 +96,13 @@ class NativeQmlGateClient:
         if not self.is_available:
             return NativeGateProbe(available=False)
 
+        need_q_hat = (atomic_vecs is not None and len(atomic_vecs) > 0) or (
+            self.uncertainty_probe is not None
+        )
         payload: Dict[str, Any] = {
             "query": query,
             "top_k": top_k,
-            "return_query_vec": atomic_vecs is not None and len(atomic_vecs) > 0,
+            "return_query_vec": need_q_hat,
         }
         if bank_path:
             payload["bank_path"] = bank_path
@@ -102,9 +129,13 @@ class NativeQmlGateClient:
             n_tokens=int(data.get("n_tokens", 0)),
         )
 
-        # If caller supplied live cartridge vectors, score q_hat directly against them in 0.05 ms.
-        if atomic_vecs is not None and len(atomic_vecs) > 0 and isinstance(data.get("q_hat"), list):
+        q_hat: Optional[np.ndarray] = None
+        if isinstance(data.get("q_hat"), list) and len(data["q_hat"]) > 0:
             q_hat = np.asarray(data["q_hat"], dtype=np.float32)
+            probe.q_hat = q_hat
+
+        # If caller supplied live cartridge vectors, score q_hat directly against them in 0.05 ms.
+        if atomic_vecs is not None and len(atomic_vecs) > 0 and q_hat is not None:
             scale = float(np.clip(float(data.get("attn_scale", 10.0)), 1.0, 50.0))
             null_logit = float(data.get("null_logit", 0.0))
             vecs = atomic_vecs.astype(np.float32, copy=False)
@@ -122,5 +153,19 @@ class NativeQmlGateClient:
             probe.null_prob = float(data.get("null_prob", 1.0))
             probe.best_slot = int(data.get("best_slot", -1))
             probe.best_prob = float(data.get("best_prob", 0.0))
+
+        # ADR-003: Optional zero-extra-pass epistemic uncertainty probe on projected residual q_hat
+        probe.effective_null_prob = probe.null_prob
+        if self.uncertainty_probe is not None and q_hat is not None and q_hat.size == self.uncertainty_probe.dim:
+            u = self.uncertainty_probe.score(q_hat)
+            probe.uncertainty_score = round(u.raw_score, 4)
+            probe.uncertainty_prob = round(u.uncertainty_prob, 4)
+            probe.uncertainty_triggered = u.triggered
+            probe_null = 1.0 - u.uncertainty_prob
+            if probe.null_prob is not None:
+                w = self.uncertainty_probe_weight
+                probe.effective_null_prob = float(w * probe_null + (1.0 - w) * probe.null_prob)
+            else:
+                probe.effective_null_prob = float(probe_null)
 
         return probe
