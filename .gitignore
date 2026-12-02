@@ -48,8 +48,14 @@ cartridges/*
 # Experiment outputs and raw datasets
 experiments/results/*
 !experiments/results/.gitkeep
-training/datasets/*
-!training/datasets/.gitkeep
+training/datasets/cache/
+training/datasets/built/
+*.qmla
+*.qmlw
+*.qmlm
+
+# Local client config
+paseo.json
 
 # IDEs and OS files
 .vscode/
