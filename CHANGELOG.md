@@ -1,7 +1,6 @@
-# Changelog (`Qwen-Memory-Lab`)
+# Changelog (`Latent-Memory-Lab`)
 
-All notable changes to the neural & multi-tier memory engine in `Qwen-Memory-Lab` are documented here.
-Status: Ready to commit manually from `d:\Qwen-Memory-Lab` (NOT committed yet).
+All notable changes to the neural & multi-tier memory engine in `Latent-Memory-Lab` (formerly `Qwen-Memory-Lab`) are documented here.
 
 ---
 

@@ -1,4 +1,4 @@
-# Qwen-Memory-Lab -> UNME Memory Engine Roadmap
+# Latent-Memory-Lab -> UNME Memory Engine Roadmap
 
 Saved backlog of the 5 remaining engineering tasks to finalize the memory engine before migrating clean production modules to `D:\unme`.
 

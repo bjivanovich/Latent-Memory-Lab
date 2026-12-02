@@ -56,7 +56,7 @@ PRODUCTION_FILES: List[str] = [
 
 SDK_README = """# UNME Memory Engine SDK (Clean Runtime Package)
 
-Self-contained production runtime exported from `Qwen-Memory-Lab` with zero lab or benchmark dependencies.
+Self-contained production runtime exported from `Latent-Memory-Lab` with zero lab or benchmark dependencies.
 
 ## Quick Start (Python Facade)
 

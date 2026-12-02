@@ -2,7 +2,7 @@
 
 **Model-Agnostic, Multi-Tier Neural + Hybrid Long-Term Memory Engine for Local LLMs (`llama.cpp` / `llamAmpere-Ultra`), validated end-to-end on a single RTX 3090 (24 GB VRAM).**
 
-Latent-Memory-Lab is an open research and engineering repository that investigates how local quantized GGUF models can maintain months or years of persistent project and conversation memory without blowing up KV cache VRAM, suffering from context rot, or losing exact technical details during harness compaction. Validated production modules graduate cleanly into **UNME (Universal Neural Memory Engine)** via a standalone SDK exporter (`dist/unme_memory_sdk/`).
+Latent-Memory-Lab (formerly `Qwen-Memory-Lab`) is an open research and engineering repository that investigates how local quantized GGUF models — across Dense (Qwen3.8-27B), MoE Hyper-Connections (Gyro-Coder), and Hybrid/Recurrent (Inkling 2 Mini) architectures — can maintain months or years of persistent project and conversation memory without blowing up KV cache VRAM, suffering from context rot, or losing exact technical details during harness compaction. Validated production modules graduate cleanly into **UNME (Universal Neural Memory Engine)** via a standalone SDK exporter (`dist/unme_memory_sdk/`).
 
 ---
 
@@ -194,7 +194,7 @@ All non-memory `llama-server` endpoints (`/v1/models`, `/props`, `/slots`, `/tok
 ## Repository Structure & SDK Export
 
 ```text
-Qwen-Memory-Lab/
+Latent-Memory-Lab/
 |-- memory/
 |   |-- engine.py                    # Unified MemoryEngine production facade
 |   |-- manifest.py                  # Versioned cartridge manifest.json (schema v1)
