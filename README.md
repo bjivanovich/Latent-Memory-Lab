@@ -135,15 +135,17 @@ Keep your existing client URL (`8080`, `8085`, or `18000`) unchanged — the lau
 ### Option 2: Direct Proxy + `llama-server.exe`
 
 ```powershell
-# Terminal 1: llama-server with native Stage-1 latent gate
-llama-server.exe -m <model.gguf> -ngl 99 -c 8192 --port 8080 --qml-weights <adapter.qmlw>
+# Terminal 1: llama-server with native Stage-1 latent gate (pre-trained adapters included in adapters/)
+llama-server.exe -m <model.gguf> -ngl 99 -c 8192 --port 8080 --qml-weights adapters/qwen38-27b-l14-l16-v2-null.qmlw
 
-# Terminal 2: OpenAI-compatible Memory Proxy
+# Terminal 2: OpenAI-compatible Memory Proxy (+ optional ADR-003 probe & adaptive Tier-3)
 python tools/memory_proxy_server.py `
   --registry experiments/results/cartridges_registry.json `
   --upstream http://127.0.0.1:8080 `
   --port 8088 `
   --default-project unme `
+  --uncertainty-probe adapters/probes/uncertainty_probe_qwen38.json `
+  --adaptive-tier3-threshold 0.50 `
   --rolling-window 0
 ```
 
@@ -203,6 +205,7 @@ All non-memory `llama-server` endpoints (`/v1/models`, `/props`, `/slots`, `/tok
 
 ```text
 Latent-Memory-Lab/
+|-- adapters/                        # Pre-trained .qmlw Stage-1 adapters & ADR-003 probes JSON
 |-- memory/
 |   |-- engine.py                    # Unified MemoryEngine production facade
 |   |-- manifest.py                  # Versioned cartridge manifest.json (schema v1)
